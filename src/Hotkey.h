@@ -7,9 +7,8 @@ struct Hotkey {
     int (*claim)(HMODULE,const char*,const int*,int,const char*)=nullptr;
     void (*release)(int)=nullptr;
 
-    void start(HMODULE self) {
+    void start(HMODULE self,int key=VK_END) {
         if (id>0 || !self || !claim || !release) return;
-        constexpr int key=VK_END;
         id=claim(self,nullptr,&key,1,"Toggle FocusLoot");
     }
     void stop() {

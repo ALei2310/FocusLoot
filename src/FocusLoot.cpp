@@ -12,6 +12,16 @@
 #include "Hotkey.h"
 #include "Layers.h"
 #include "WallQuery.h"
+#include "vise/vise.h"
+
+#ifdef _MSC_VER
+#include <intrin.h>
+#define FOCUSLOOT_NOINLINE __declspec(noinline)
+#define FOCUSLOOT_CALLER() _ReturnAddress()
+#else
+#define FOCUSLOOT_NOINLINE __attribute__((noinline))
+#define FOCUSLOOT_CALLER() __builtin_return_address(0)
+#endif
 
 KEROSENE_ADDON_MANIFEST("local.focusloot", "FocusLoot · 专注拾取", "3.1.3-test", 1);
 
@@ -28,6 +38,8 @@ Hud hud;
 WallQuery wall;
 bool useWallQuery=false;
 Hotkey hotkey;
+int toggleKey=VK_END;
+const vise_host_api_v1* viseHost{};
 std::atomic<bool> togglePending{};
 constexpr uint64_t playerId=0x6471F11FF69D8A77ull,playerCoords=0x6C660BB25792A0F9ull;
 constexpr uint64_t toScreen=0x3374F13934AF2850ull,aspectRatio=0xF9F0FE6C20641BA6ull;
@@ -97,8 +109,8 @@ struct FocusWorld {
     }
 } focusWorld;
 
-__attribute__((noinline)) void onSubmit(void* manager,void* object,const void* raw) noexcept {
-    const auto pc=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+FOCUSLOOT_NOINLINE void onSubmit(void* manager,void* object,const void* raw) noexcept {
+    const auto pc=reinterpret_cast<uintptr_t>(FOCUSLOOT_CALLER());
     auto submit=reinterpret_cast<Submit>(trampoline);
     router.dispatch(image+managerRva,pc-reinterpret_cast<uintptr_t>(image),manager,object,raw,submit,modelOf);
 }
@@ -112,7 +124,7 @@ bool inFocus(const Entity& e) {
            reinterpret_cast<Active>(image+0x36a52d0)(p);
 }
 void key(DWORD k,WORD,BYTE,BOOL,BOOL alt,BOOL repeat,BOOL up) {
-    if (k==VK_END && !up && !repeat && !alt) togglePending=true;
+    if (int(k)==toggleKey && !up && !repeat && !alt) togglePending=true;
 }
 void unload() {
     menu.ready=false;
@@ -166,6 +178,7 @@ Defaults readSettings() {
     config.diamond=setting(L"HudDiamond",0);
     config.opacity=setting(L"HudOpacity",90);
     config.language=setting(L"Language",Automatic);
+    toggleKey=setting(L"ToggleKey",VK_END);
     return config;
 }
 bool validate() {
@@ -210,7 +223,7 @@ void loadExtras(bool useLayers) {
     if (!dll) return;
     optionalExport(dll,"inputClaim",hotkey.claim);
     optionalExport(dll,"inputRelease",hotkey.release);
-    hotkey.start(self);
+    hotkey.start(self,toggleKey);
     if (!useLayers) return;
     auto& layers=display.layers;
     optionalExport(dll,"layerBegin",layers.begin);
@@ -221,15 +234,35 @@ void loadExtras(bool useLayers) {
         ? "[FocusLoot] Cached marker layers requested and supported."
         : "[FocusLoot] Marker layers unavailable. Using direct lines.");
 }
+// Before VISE 1.1.0 its ViceHook.dll answered 0 to every hookInstall, so VISE itself places the hook.
+bool installSubmitHook() {
+    if (viseHost) {
+        vise_hook_desc_v1 desc{};
+        desc.size=sizeof(desc);
+        desc.target_rva=submitRva;
+        desc.detour=reinterpret_cast<void*>(&onSubmit);
+        desc.original=&trampoline;
+        desc.expected=expected;
+        desc.expected_len=sizeof(expected);
+        vise_handle_t handle{};
+        const auto status=viseHost->register_hook(viseHost->ctx,&desc,&handle);
+        if (status==VISE_OK) return true;
+        char line[120];
+        std::snprintf(line,sizeof(line),"[FocusLoot] VISE refused the hook (%s).",vise_status_name(status));
+        logLine(line);
+        return false;
+    }
+    const int id=hookInstall(self,image+submitRva,reinterpret_cast<void*>(&onSubmit),
+                             &trampoline,expected,int(sizeof(expected)));
+    if (id>0 && !trampoline) hookRemove(id);
+    return id>0 && trampoline;
+}
 bool start() {
     const auto settings=readSettings();
     useWallQuery=settings.wallQuery;
     menu.standalone(settings,GetModuleHandleW(L"Kerosene.asi")!=nullptr);
     if (!validate()) {logLine("[FocusLoot] native build mismatch. Original rendering retained.");return false;}
-    const int id=hookInstall(self,image+submitRva,reinterpret_cast<void*>(&onSubmit),
-                             &trampoline,expected,int(sizeof(expected)));
-    if (id<=0 || !trampoline) {
-        if (id>0) hookRemove(id);
+    if (!installSubmitHook()) {
         logLine("[FocusLoot] native mask hook unavailable. Original rendering retained.");
         return false;
     }
@@ -239,8 +272,9 @@ bool start() {
     menu.ready=true;
     char line[220]{};
     std::snprintf(line,sizeof(line),
-        "[FocusLoot] 3.1.3-test hybrid ready. %s. End toggles. WallQuery=%d. Native HUD lifetime=%llu ms.",
+        "[FocusLoot] 3.1.3-test hybrid ready. %s. Key %d toggles. WallQuery=%d. Native HUD lifetime=%llu ms.",
         menu.mode==Menu::Mode::Standalone?"ViceHook standalone":"Kerosene addon",
+        toggleKey,
         int(useWallQuery),static_cast<unsigned long long>(lifetimeMs));
     logLine(line);
     return true;
@@ -311,6 +345,21 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
 }
 extern "C" KEROSENE_EXPORT void KEROSENE_CALL kerosene_addon_shutdown() {
     nativefocus::menu.stop();
+}
+
+// VISE calls this instead of only loading the plugin; the host table is where its hooks are.
+VISE_PLUGIN_ENTRY(const vise_host_api_v1* host,vise_plugin_info_v1* info) {
+    if (!host || !info || host->abi_major!=VISE_ABI_MAJOR) return VISE_ERR_ABI_MISMATCH;
+    static const char name[]="FocusLoot",version[]="3.1.3",author[]="khalil-soul";
+    info->size=sizeof(*info);
+    info->abi_major=VISE_ABI_MAJOR;
+    info->abi_minor=0;
+    info->name={name,sizeof(name)-1};
+    info->version={version,sizeof(version)-1};
+    info->author={author,sizeof(author)-1};
+    if (host->size>=offsetof(vise_host_api_v1,register_hook)+sizeof(host->register_hook) && host->register_hook)
+        nativefocus::viseHost=host;
+    return VISE_OK;
 }
 
 BOOL WINAPI DllMain(HMODULE module,DWORD reason,LPVOID reserved) {
